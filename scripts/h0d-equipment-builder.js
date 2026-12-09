@@ -240,7 +240,8 @@ function requireActorDeliveryDefinition(key) {
   const meta=def.catalogue??{};
   if (def.legacyValidation?.blocked || def.legacyUnmapped || meta.pret_pour_builder === false ||
       meta.non_marchand === true || meta.mj_seul === true ||
-      meta.statut==="validee_mj_generation_manuelle" ||
+      ["validee_mj_generation_manuelle","archive_source_rapprochee_generation_mj"].includes(meta.statut) ||
+      (meta.etiquettes?.includes("generation_mj") && meta.etiquettes?.includes("hors_stock")) ||
       meta.parametres_encore_provisoires?.length>0)
     throw new Error("Référence non livrable en commerce : "+key);
   if (!Object.hasOwn(TEMPLATE_KEYS,def.kind) || TEMPLATE_KEYS[def.kind] !== def.templateKey ||
