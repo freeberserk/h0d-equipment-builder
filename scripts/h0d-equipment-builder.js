@@ -1,6 +1,6 @@
 import {ensureManagedLauncherMacro} from "./h0d-launcher-macro.js";
 const MODULE_ID = "h0d-equipment-builder";
-const MODULE_VERSION = "0.2.7";
+const MODULE_VERSION = "0.2.8";
 const ROOT_FOLDER = "H0D — Équipement généré";
 const STOCK_ROOT_FOLDER = "H0D — Stocks générés";
 const REFERENCE_FOLDER = "H0D — Catalogue de validation";
@@ -224,6 +224,64 @@ async function buildReferenceItem(key, {mode="update"}={}) {
   });
 
   return item;
+}
+
+
+/** Livraison directe : aucun prototype du monde n'est créé, déplacé ou modifié.
+ * Le stock commercial fixe le nombre d'unités, pas le conditionnement par défaut.
+ * Chaque achat crée une nouvelle pile, afin de préserver l'état des piles existantes.
+ */
+async function createActorItems(key, actor, {units=1}={}) {
+  if (!game.user?.isGM) throw new Error("Livraison canonique réservée au MJ.");
+  if (actor?.documentName !== "Actor" || !actor.createEmbeddedDocuments || !actor.deleteEmbeddedDocuments)
+    throw new Error("Inventaire destinataire invalide.");
+  if (!Number.isSafeInteger(units) || units < 1) throw new Error("Quantité de livraison invalide.");
+  requireCatalogue();
+  const def=getDefinition(key);
+  if (!def || def.key !== key) throw new Error("Référence absente de H0D Catalogue : "+key);
+  if (def.legacyValidation?.blocked || def.legacyUnmapped || def.catalogue?.pret_pour_builder !== true ||
+      def.catalogue?.non_marchand === true || def.catalogue?.mj_seul === true ||
+      (Array.isArray(def.catalogue?.donnees_provisoires) && def.catalogue.donnees_provisoires.length))
+    throw new Error("Référence non livrable en commerce : "+key);
+  if (TEMPLATE_KEYS[def.kind] !== def.templateKey || !def.props || typeof def.props !== "object" || Array.isArray(def.props))
+    throw new Error("Définition ou type de template incohérent : "+key);
+  const t=template(def.templateKey);
+  if (!t) throw new Error("Template canonique introuvable : "+def.templateKey);
+  const quantityField=def.kind==="resource"?"H0D_Ressource_Quantite":
+    def.kind==="object"?"H0D_Objet_Quantite":null;
+  if (quantityField && !Object.hasOwn(def.props,quantityField))
+    throw new Error("Quantité canonique absente : "+key);
+  const count=quantityField?1:units;
+  if (count>100) throw new Error("Livraison de plus de 100 équipements distincts refusée.");
+  const created=[];
+  try {
+    for(let i=0;i<count;i++){
+      const data=itemCreateData(def);
+      delete data.folder;
+      const [item]=await actor.createEmbeddedDocuments("Item",[data]);
+      if(!item) throw new Error("Création d'Item non confirmée : "+key);
+      created.push(item);
+      await applyDefinition(item,def);
+      const changes={};
+      const props=item.system?.props??{};
+      if(quantityField) changes["system.props."+quantityField]=String(units);
+      if(Object.hasOwn(props,"H0D_Stockage")) changes["system.props.H0D_Stockage"]="PJ";
+      for(const field of ["H0D_Armure_Active","H0D_Objet_Actif","H0D_Objet_Munition_Active"])
+        if(Object.hasOwn(props,field))changes["system.props."+field]=false;
+      if(Object.keys(changes).length) await item.update(changes);
+      if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
+          item.getFlag(MODULE_ID,"catalogKey")!==key ||
+          (quantityField && Number(item.system?.props?.[quantityField])!==units))
+        throw new Error("Contrôle de livraison non conforme : "+key);
+    }
+    return created;
+  }catch(error){
+    if(created.length){
+      try{await actor.deleteEmbeddedDocuments("Item",created.map(item=>item.id));}
+      catch(rollback){throw new Error(String(error?.message||error)+" ; retrait des Items créés impossible, intervention MJ nécessaire : "+String(rollback?.message||rollback));}
+    }
+    throw error;
+  }
 }
 
 function shuffle(values) {
@@ -526,6 +584,7 @@ Hooks.once("ready", async () => {
   const api = {
     open:openBuilder,
     buildItem:buildReferenceItem,
+    createActorItems,
     buildStock,
     buildValidationCatalog,
     registerDefinition,
