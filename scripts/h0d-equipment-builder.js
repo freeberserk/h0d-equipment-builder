@@ -265,6 +265,20 @@ function checkActorDelivery(key) {
   catch(error){return {ok:false,reason:String(error?.message||error)};}
 }
 
+function deliveryValueMatches(actual,expected) {
+  if(actual===expected)return true;
+  if(expected && typeof expected==="object"){
+    if(!actual || typeof actual!=="object" || Array.isArray(actual)!==Array.isArray(expected))return false;
+    return Object.entries(expected).every(([k,v])=>Object.hasOwn(actual,k)&&deliveryValueMatches(actual[k],v));
+  }
+  if((typeof actual==="number"&&typeof expected==="string")||
+     (typeof actual==="string"&&typeof expected==="number")){
+    return String(actual).trim()!==""&&String(expected).trim()!==""&&
+      Number.isFinite(Number(actual))&&Number(actual)===Number(expected);
+  }
+  return false;
+}
+
 /** Livraison directe : aucun prototype du monde n'est créé, déplacé ou modifié.
  * Le stock commercial fixe le nombre d'unités, pas le conditionnement par défaut.
  * Chaque achat crée une nouvelle pile, afin de préserver l'état des piles existantes.
@@ -293,6 +307,11 @@ async function createActorItems(key, actor, {units=1}={}) {
       for(const field of ["H0D_Arme_Equipee","H0D_Arme_Active","H0D_Armure_Active","H0D_Objet_Actif","H0D_Objet_Munition_Active"])
         if(Object.hasOwn(props,field))changes["system.props."+field]=false;
       if(Object.keys(changes).length) await item.update(changes);
+      const expected={...def.props};
+      for(const field of Object.keys(changes))expected[field.slice("system.props.".length)]=changes[field];
+      const mismatches=Object.entries(expected).filter(([field,value])=>
+        !deliveryValueMatches(item.system?.props?.[field],value)).map(([field])=>field);
+      if(mismatches.length)throw new Error("Propriétés non conformes après création : "+mismatches.join(", "));
       if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
           item.getFlag(MODULE_ID,"catalogKey")!==key ||
           (quantityField && Number(item.system?.props?.[quantityField])!==units))
