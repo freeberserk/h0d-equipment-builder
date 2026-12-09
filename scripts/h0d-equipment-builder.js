@@ -227,6 +227,44 @@ async function buildReferenceItem(key, {mode="update"}={}) {
 }
 
 
+const DELIVERY_FIELDS = {
+  weapon:{text:["H0D_Arme_Categorie","H0D_Arme_Degats","H0D_Arme_Type_Degats"],numeric:["H0D_Arme_Portee","H0D_Arme_Mains","H0D_Arme_Encombrement","H0D_Arme_Critique_Seuil","H0D_Arme_Critique_Multiplicateur"]},
+  armor:{text:["H0D_Armure_Type","H0D_Armure_Zone"],numeric:["H0D_Armure_Bonus_Defense","H0D_Armure_Encombrement"]},
+  object:{text:["H0D_Objet_Type"],numeric:["H0D_Objet_Quantite","H0D_Objet_Charge_Unitaire"]},
+  resource:{text:["H0D_Ressource_Type","H0D_Ressource_Qualite"],numeric:["H0D_Ressource_Quantite","H0D_Ressource_Charge_Unitaire","H0D_Ressource_Valeur_Unitaire"]}
+};
+function requireActorDeliveryDefinition(key) {
+  requireCatalogue();
+  const def=getDefinition(key);
+  if (!def || def.key !== key) throw new Error("Référence absente de H0D Catalogue : "+key);
+  const meta=def.catalogue??{};
+  if (def.legacyValidation?.blocked || def.legacyUnmapped || meta.pret_pour_builder === false ||
+      meta.non_marchand === true || meta.mj_seul === true ||
+      meta.statut==="validee_mj_generation_manuelle" ||
+      meta.parametres_encore_provisoires?.length>0)
+    throw new Error("Référence non livrable en commerce : "+key);
+  if (!Object.hasOwn(TEMPLATE_KEYS,def.kind) || TEMPLATE_KEYS[def.kind] !== def.templateKey ||
+      !def.props || typeof def.props !== "object" || Array.isArray(def.props))
+    throw new Error("Définition ou type de template incohérent : "+key);
+  const fields=DELIVERY_FIELDS[def.kind],p=def.props;
+  const missing=[
+    ...fields.text.filter(k=>typeof p[k]!=="string"||!p[k].trim()),
+    ...fields.numeric.filter(k=>!["number","string"].includes(typeof p[k]) ||
+      String(p[k]).trim()==="" || !Number.isFinite(Number(p[k])) || Number(p[k])<0)
+  ];
+  if(missing.length)throw new Error("Données de livraison manquantes ou invalides : "+missing.join(", "));
+  const t=template(def.templateKey);
+  if (!t) throw new Error("Template canonique introuvable : "+def.templateKey);
+  const quantityField=def.kind==="resource"?"H0D_Ressource_Quantite":
+    def.kind==="object"?"H0D_Objet_Quantite":null;
+  return {def,t,quantityField};
+}
+/** Audit de disponibilité sans création de document, utilisable par H0D Loot. */
+function checkActorDelivery(key) {
+  try{requireActorDeliveryDefinition(key);return {ok:true};}
+  catch(error){return {ok:false,reason:String(error?.message||error)};}
+}
+
 /** Livraison directe : aucun prototype du monde n'est créé, déplacé ou modifié.
  * Le stock commercial fixe le nombre d'unités, pas le conditionnement par défaut.
  * Chaque achat crée une nouvelle pile, afin de préserver l'état des piles existantes.
@@ -236,21 +274,7 @@ async function createActorItems(key, actor, {units=1}={}) {
   if (actor?.documentName !== "Actor" || !actor.createEmbeddedDocuments || !actor.deleteEmbeddedDocuments)
     throw new Error("Inventaire destinataire invalide.");
   if (!Number.isSafeInteger(units) || units < 1) throw new Error("Quantité de livraison invalide.");
-  requireCatalogue();
-  const def=getDefinition(key);
-  if (!def || def.key !== key) throw new Error("Référence absente de H0D Catalogue : "+key);
-  if (def.legacyValidation?.blocked || def.legacyUnmapped || def.catalogue?.pret_pour_builder !== true ||
-      def.catalogue?.non_marchand === true || def.catalogue?.mj_seul === true ||
-      (Array.isArray(def.catalogue?.donnees_provisoires) && def.catalogue.donnees_provisoires.length))
-    throw new Error("Référence non livrable en commerce : "+key);
-  if (TEMPLATE_KEYS[def.kind] !== def.templateKey || !def.props || typeof def.props !== "object" || Array.isArray(def.props))
-    throw new Error("Définition ou type de template incohérent : "+key);
-  const t=template(def.templateKey);
-  if (!t) throw new Error("Template canonique introuvable : "+def.templateKey);
-  const quantityField=def.kind==="resource"?"H0D_Ressource_Quantite":
-    def.kind==="object"?"H0D_Objet_Quantite":null;
-  if (quantityField && !Object.hasOwn(def.props,quantityField))
-    throw new Error("Quantité canonique absente : "+key);
+  const {def,t,quantityField}=requireActorDeliveryDefinition(key);
   const count=quantityField?1:units;
   if (count>100) throw new Error("Livraison de plus de 100 équipements distincts refusée.");
   const created=[];
@@ -266,7 +290,7 @@ async function createActorItems(key, actor, {units=1}={}) {
       const props=item.system?.props??{};
       if(quantityField) changes["system.props."+quantityField]=String(units);
       if(Object.hasOwn(props,"H0D_Stockage")) changes["system.props.H0D_Stockage"]="PJ";
-      for(const field of ["H0D_Armure_Active","H0D_Objet_Actif","H0D_Objet_Munition_Active"])
+      for(const field of ["H0D_Arme_Equipee","H0D_Arme_Active","H0D_Armure_Active","H0D_Objet_Actif","H0D_Objet_Munition_Active"])
         if(Object.hasOwn(props,field))changes["system.props."+field]=false;
       if(Object.keys(changes).length) await item.update(changes);
       if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
@@ -585,6 +609,7 @@ Hooks.once("ready", async () => {
     open:openBuilder,
     buildItem:buildReferenceItem,
     createActorItems,
+    checkActorDelivery,
     buildStock,
     buildValidationCatalog,
     registerDefinition,
