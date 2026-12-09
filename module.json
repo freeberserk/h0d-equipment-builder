@@ -2,7 +2,7 @@
   "id": "h0d-equipment-builder",
   "title": "H0D Equipment Builder",
   "description": "Générateur H0D : toutes les définitions sont lues directement depuis H0D Catalogue.",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "authors": [
     {
       "name": "JDR Zero Dawn"

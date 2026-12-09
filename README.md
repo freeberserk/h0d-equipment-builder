@@ -1,3 +1,9 @@
+## 0.2.8 — Livraison canonique directe
+
+- API MJ `createActorItems(key, actor, {units})` : création dans l'inventaire destinataire via le template canonique et les propriétés de H0D Catalogue, sans prototype du monde ni fusion de piles. Quantité commerciale explicite, stockage PJ, équipements inactifs à la livraison.
+- Refus des références absentes, non marchandes, réservées au MJ, bloquées ou non prêtes ; retrait compensatoire des Items créés si l'application du template échoue.
+- API `buildItem` historique inchangée. Validation réelle Foundry/CSB dans BAC-à-SABLES requise.
+
 ## v0.2.7 — Catalogue, unique source d'équipement
 
 - Toutes les créations consultent les définitions de **H0D Catalogue** à la demande. Aucun repli vers les 33 références historiques locales et aucune copie concurrente ; si le Catalogue n'est pas prêt, la création est refusée.

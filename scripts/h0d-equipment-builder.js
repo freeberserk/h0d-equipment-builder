@@ -1,6 +1,6 @@
 import {ensureManagedLauncherMacro} from "./h0d-launcher-macro.js";
 const MODULE_ID = "h0d-equipment-builder";
-const MODULE_VERSION = "0.2.7";
+const MODULE_VERSION = "0.2.8";
 const ROOT_FOLDER = "H0D — Équipement généré";
 const STOCK_ROOT_FOLDER = "H0D — Stocks générés";
 const REFERENCE_FOLDER = "H0D — Catalogue de validation";
@@ -224,6 +224,108 @@ async function buildReferenceItem(key, {mode="update"}={}) {
   });
 
   return item;
+}
+
+
+const DELIVERY_FIELDS = {
+  weapon:{text:["H0D_Arme_Categorie","H0D_Arme_Degats","H0D_Arme_Type_Degats"],numeric:["H0D_Arme_Portee","H0D_Arme_Mains","H0D_Arme_Encombrement","H0D_Arme_Critique_Seuil","H0D_Arme_Critique_Multiplicateur"]},
+  armor:{text:["H0D_Armure_Type","H0D_Armure_Zone"],numeric:["H0D_Armure_Bonus_Defense","H0D_Armure_Encombrement"]},
+  object:{text:["H0D_Objet_Type"],numeric:["H0D_Objet_Quantite","H0D_Objet_Charge_Unitaire"]},
+  resource:{text:["H0D_Ressource_Type","H0D_Ressource_Qualite"],numeric:["H0D_Ressource_Quantite","H0D_Ressource_Charge_Unitaire","H0D_Ressource_Valeur_Unitaire"]}
+};
+function requireActorDeliveryDefinition(key) {
+  requireCatalogue();
+  const def=getDefinition(key);
+  if (!def || def.key !== key) throw new Error("Référence absente de H0D Catalogue : "+key);
+  const meta=def.catalogue??{};
+  if (def.legacyValidation?.blocked || def.legacyUnmapped || meta.pret_pour_builder === false ||
+      meta.non_marchand === true || meta.mj_seul === true ||
+      ["validee_mj_generation_manuelle","archive_source_rapprochee_generation_mj"].includes(meta.statut) ||
+      (meta.etiquettes?.includes("generation_mj") && meta.etiquettes?.includes("hors_stock")) ||
+      meta.parametres_encore_provisoires?.length>0)
+    throw new Error("Référence non livrable en commerce : "+key);
+  if (!Object.hasOwn(TEMPLATE_KEYS,def.kind) || TEMPLATE_KEYS[def.kind] !== def.templateKey ||
+      !def.props || typeof def.props !== "object" || Array.isArray(def.props))
+    throw new Error("Définition ou type de template incohérent : "+key);
+  const fields=DELIVERY_FIELDS[def.kind],p=def.props;
+  const missing=[
+    ...fields.text.filter(k=>typeof p[k]!=="string"||!p[k].trim()),
+    ...fields.numeric.filter(k=>!["number","string"].includes(typeof p[k]) ||
+      String(p[k]).trim()==="" || !Number.isFinite(Number(p[k])) || Number(p[k])<0)
+  ];
+  if(missing.length)throw new Error("Données de livraison manquantes ou invalides : "+missing.join(", "));
+  const t=template(def.templateKey);
+  if (!t) throw new Error("Template canonique introuvable : "+def.templateKey);
+  const quantityField=def.kind==="resource"?"H0D_Ressource_Quantite":
+    def.kind==="object"?"H0D_Objet_Quantite":null;
+  return {def,t,quantityField};
+}
+/** Audit de disponibilité sans création de document, utilisable par H0D Loot. */
+function checkActorDelivery(key) {
+  try{requireActorDeliveryDefinition(key);return {ok:true};}
+  catch(error){return {ok:false,reason:String(error?.message||error)};}
+}
+
+function deliveryValueMatches(actual,expected) {
+  if(actual===expected)return true;
+  if(expected && typeof expected==="object"){
+    if(!actual || typeof actual!=="object" || Array.isArray(actual)!==Array.isArray(expected))return false;
+    return Object.entries(expected).every(([k,v])=>Object.hasOwn(actual,k)&&deliveryValueMatches(actual[k],v));
+  }
+  if((typeof actual==="number"&&typeof expected==="string")||
+     (typeof actual==="string"&&typeof expected==="number")){
+    return String(actual).trim()!==""&&String(expected).trim()!==""&&
+      Number.isFinite(Number(actual))&&Number(actual)===Number(expected);
+  }
+  return false;
+}
+
+/** Livraison directe : aucun prototype du monde n'est créé, déplacé ou modifié.
+ * Le stock commercial fixe le nombre d'unités, pas le conditionnement par défaut.
+ * Chaque achat crée une nouvelle pile, afin de préserver l'état des piles existantes.
+ */
+async function createActorItems(key, actor, {units=1}={}) {
+  if (!game.user?.isGM) throw new Error("Livraison canonique réservée au MJ.");
+  if (actor?.documentName !== "Actor" || !actor.createEmbeddedDocuments || !actor.deleteEmbeddedDocuments)
+    throw new Error("Inventaire destinataire invalide.");
+  if (!Number.isSafeInteger(units) || units < 1) throw new Error("Quantité de livraison invalide.");
+  const {def,t,quantityField}=requireActorDeliveryDefinition(key);
+  const count=quantityField?1:units;
+  if (count>100) throw new Error("Livraison de plus de 100 équipements distincts refusée.");
+  const created=[];
+  try {
+    for(let i=0;i<count;i++){
+      const data=itemCreateData(def);
+      delete data.folder;
+      const [item]=await actor.createEmbeddedDocuments("Item",[data]);
+      if(!item) throw new Error("Création d'Item non confirmée : "+key);
+      created.push(item);
+      await applyDefinition(item,def);
+      const changes={};
+      const props=item.system?.props??{};
+      if(quantityField) changes["system.props."+quantityField]=String(units);
+      if(Object.hasOwn(props,"H0D_Stockage")) changes["system.props.H0D_Stockage"]="PJ";
+      for(const field of ["H0D_Arme_Equipee","H0D_Arme_Active","H0D_Armure_Active","H0D_Objet_Actif","H0D_Objet_Munition_Active"])
+        if(Object.hasOwn(props,field))changes["system.props."+field]=false;
+      if(Object.keys(changes).length) await item.update(changes);
+      const expected={...def.props};
+      for(const field of Object.keys(changes))expected[field.slice("system.props.".length)]=changes[field];
+      const mismatches=Object.entries(expected).filter(([field,value])=>
+        !deliveryValueMatches(item.system?.props?.[field],value)).map(([field])=>field);
+      if(mismatches.length)throw new Error("Propriétés non conformes après création : "+mismatches.join(", "));
+      if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
+          item.getFlag(MODULE_ID,"catalogKey")!==key ||
+          (quantityField && Number(item.system?.props?.[quantityField])!==units))
+        throw new Error("Contrôle de livraison non conforme : "+key);
+    }
+    return created;
+  }catch(error){
+    if(created.length){
+      try{await actor.deleteEmbeddedDocuments("Item",created.map(item=>item.id));}
+      catch(rollback){throw new Error(String(error?.message||error)+" ; retrait des Items créés impossible, intervention MJ nécessaire : "+String(rollback?.message||rollback));}
+    }
+    throw error;
+  }
 }
 
 function shuffle(values) {
@@ -526,6 +628,8 @@ Hooks.once("ready", async () => {
   const api = {
     open:openBuilder,
     buildItem:buildReferenceItem,
+    createActorItems,
+    checkActorDelivery,
     buildStock,
     buildValidationCatalog,
     registerDefinition,
