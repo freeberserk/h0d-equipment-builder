@@ -1,6 +1,6 @@
 import {ensureManagedLauncherMacro} from "./h0d-launcher-macro.js";
 const MODULE_ID = "h0d-equipment-builder";
-const MODULE_VERSION = "0.2.8";
+const MODULE_VERSION = "0.2.9";
 const ROOT_FOLDER = "H0D — Équipement généré";
 const STOCK_ROOT_FOLDER = "H0D — Stocks générés";
 const REFERENCE_FOLDER = "H0D — Catalogue de validation";
@@ -307,12 +307,30 @@ async function createActorItems(key, actor, {units=1}={}) {
       if(Object.hasOwn(props,"H0D_Stockage")) changes["system.props.H0D_Stockage"]="PJ";
       for(const field of ["H0D_Arme_Equipee","H0D_Arme_Active","H0D_Armure_Active","H0D_Objet_Actif","H0D_Objet_Munition_Active"])
         if(Object.hasOwn(props,field))changes["system.props."+field]=false;
+      // Foundry/CSB may mutate or expand the update payload in-place (e.g. _id
+      // or system). Capture the intended props before handing it to update().
+      // Never derive expected catalogue keys from a returned update payload.
+      const expected=clone(def.props);
+      for(const [field,value] of Object.entries(changes)){
+        const key=field.slice("system.props.".length);
+        if(!field.startsWith("system.props.")||!key)
+          throw new Error("Champ de livraison interne invalide : "+JSON.stringify(field));
+        expected[key]=clone(value);
+      }
       if(Object.keys(changes).length) await item.update(changes);
-      const expected={...def.props};
-      for(const field of Object.keys(changes))expected[field.slice("system.props.".length)]=changes[field];
-      const mismatches=Object.entries(expected).filter(([field,value])=>
-        !deliveryValueMatches(item.system?.props?.[field],value)).map(([field])=>field);
-      if(mismatches.length)throw new Error("Propriétés non conformes après création : "+mismatches.join(", "));
+      const mismatches=[];
+      for(const [field,value] of Object.entries(expected)){
+        const actual=item.system?.props?.[field];
+        if(!deliveryValueMatches(actual,value))
+          mismatches.push({field,expected:value,actual});
+      }
+      if(mismatches.length){
+        console.warn("H0D Equipment Builder | écart livraison",{
+          reference:key,actor:actor.name,item:item.name,mismatches
+        });
+        throw new Error("Propriétés non conformes après création : "+
+          mismatches.map(({field})=>JSON.stringify(field)).join(", "));
+      }
       if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
           item.getFlag(MODULE_ID,"catalogKey")!==key ||
           (quantityField && Number(item.system?.props?.[quantityField])!==units))
