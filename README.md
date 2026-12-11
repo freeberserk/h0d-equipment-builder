@@ -1,3 +1,10 @@
+## 0.2.9 — Correctif du contrôle de livraison
+
+- BAC-à-SABLES (11 décembre) : le test direct crée les flèches renforcées et applique cinq unités, mais le contrôle rejette ensuite l'Item avec un nom de propriété vide.
+- Les valeurs attendues sont désormais isolées **avant** l'appel à Item.update ; une mutation ou expansion de son objet de mise à jour par Foundry/CSB ne peut plus ajouter une fausse propriété au contrôle.
+- Les écarts réels restent bloquants, avec nom de champ explicite et diagnostic console (attendu / reçu). Suppression compensatoire inchangée.
+- Test de régression simulant la mutation du payload par l'API ; validation réelle BAC toujours requise. Aucun changement de Catalogue, paiement, prix, stock ni inventaire existant.
+
 ## 0.2.8 — Livraison canonique directe
 
 - API MJ `createActorItems(key, actor, {units})` : création dans l'inventaire destinataire via le template canonique et les propriétés de H0D Catalogue, sans prototype du monde ni fusion de piles. Quantité commerciale explicite, stockage PJ, équipements inactifs à la livraison.
