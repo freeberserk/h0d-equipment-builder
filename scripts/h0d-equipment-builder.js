@@ -58,6 +58,31 @@ function systemFromTemplate(t) {
   return s;
 }
 
+// The resource container filters on this select. Read the actual template
+// default, not an inferred mechanical value, and preserve explicit storage.
+function prepareResourceStorage(t,props) {
+  const key="H0D_Stockage";
+  const data=typeof t.toObject==="function"?t.toObject():t;
+  if(t.id!=="H0DResTpl0000001")
+    throw new Error("H0D : identité du template Ressource incohérente.");
+  const fields=[];
+  function walk(node){
+    if(!node || typeof node!=="object")return;
+    if(node.key===key)fields.push(node);
+    for(const child of Object.values(node))walk(child);
+  }
+  walk(data.system?.body);
+  const field=fields[0];
+  const options=field?.options;
+  if(fields.length!==1 || field.type!=="select" ||
+      !Array.isArray(options) ||
+      field.defaultValue!=="PJ" || !options.some(o=>o.key==="PJ"))
+    throw new Error("H0D : stockage du template Ressource absent ou incompatible.");
+  if(!Object.hasOwn(props,key))props[key]=field.defaultValue;
+  else if(!options.some(o=>o.key===props[key]))
+    throw new Error("H0D : stockage Ressource explicite invalide ; arbitrage MJ requis.");
+}
+
 // Structural defaults only: Template Manager owns the empty slot semantics.
 function prepareDefinition(def) {
   if (!Object.hasOwn(TEMPLATE_KEYS,def.kind) || TEMPLATE_KEYS[def.kind]!==def.templateKey ||
@@ -78,6 +103,7 @@ function prepareDefinition(def) {
       props[key]=clone(value);
     }
   }
+  if(def.kind==="resource")prepareResourceStorage(t,props);
   return {t,props};
 }
 
@@ -360,6 +386,8 @@ async function createActorItems(key, actor, {units=1}={}) {
       }
       const raw=typeof item.toObject==="function"?item.toObject().system?.props:item.system?.props;
       const missingInputs=Object.keys(prepared.props).filter(k=>!Object.hasOwn(raw??{},k));
+      if(def.kind==="resource" && raw?.H0D_Stockage!=="PJ")
+        throw new Error("Stockage Ressource non persisté après livraison : "+key);
       if(missingInputs.length)throw new Error("Propriétés non persistées après livraison : "+missingInputs.join(", "));
       if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
           item.getFlag(MODULE_ID,"catalogKey")!==key ||

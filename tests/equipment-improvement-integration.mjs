@@ -54,4 +54,38 @@ const original=actorItems.length;fail=true;await assert.rejects(run('createActor
 drop=true;await assert.rejects(run('createActorItems("w",actor)'),/non conforme/);drop=false;
 assert.equal(actorItems.length,original);
 assert.equal(defs[0].props.slot,undefined);assert.equal(templates.get("item-arme").system.props.slot,undefined);
-console.log("OK — equipment preparation, protected existing references, stock identity, delivery and rollback.");
+// Resource regression: real template identity, declared default, no catalogue mutation.
+const resource={key:"r",kind:"resource",name:"R",templateKey:"item-ressource",props:{
+  H0D_Ressource_Type:"Composant",H0D_Ressource_Qualite:"Standard",
+  H0D_Ressource_Quantite:"1",H0D_Ressource_Charge_Unitaire:"0",H0D_Ressource_Valeur_Unitaire:"1"
+}};
+defs.push(resource);
+const rt=templates.get("item-ressource");
+rt.id="H0DResTpl0000001";
+rt.system.body={contents:[{key:"H0D_Stockage",type:"select",defaultValue:"PJ",options:[{key:"PJ"},{key:"Monture"}]}]};
+const field=rt.system.body.contents[0];
+assert.equal(run('checkActorDelivery("r").ok'),true);
+const r=await run('buildReferenceItem("r",{mode:"skip"})');
+assert.equal(r.system.props.H0D_Stockage,"PJ");
+const [pile]=await run('createActorItems("r",actor,{units:5})');
+assert.equal(pile.system.props.H0D_Stockage,"PJ");
+assert.equal(pile.system.props.H0D_Ressource_Quantite,"5");
+assert.equal(resource.props.H0D_Stockage,undefined);
+assert.equal(rt.system.props.H0D_Stockage,undefined);
+resource.props.H0D_Stockage="Monture";
+assert.equal(run('prepareDefinition(getDefinition("r")).props.H0D_Stockage'),"Monture");
+const [mounted]=await run('createActorItems("r",actor,{units:2})');
+assert.equal(mounted.system.props.H0D_Stockage,"PJ","delivery targets the buyer's inventory");
+resource.props.H0D_Stockage="invalid";
+assert.equal(run('checkActorDelivery("r").ok'),false);
+delete resource.props.H0D_Stockage;
+field.defaultValue="invalid";
+const beforeInvalid=actorItems.length;
+assert.equal(run('checkActorDelivery("r").ok'),false);
+await assert.rejects(run('createActorItems("r",actor)'),/stockage du template Ressource/);
+assert.equal(actorItems.length,beforeInvalid);
+field.defaultValue="PJ";
+const rs=await run('buildStock({origin:"*",kind:"resource",count:2,label:"resources"})');
+assert.equal(rs.items.length,2);
+assert.ok(rs.items.every(x=>x.system.props.H0D_Stockage==="PJ"));
+console.log("OK — equipment preparation, protected existing references, stock identity, delivery, rollback and resource storage.");
