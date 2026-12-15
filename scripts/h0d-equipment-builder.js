@@ -58,6 +58,40 @@ function systemFromTemplate(t) {
   return s;
 }
 
+// Structural defaults only: Template Manager owns the empty slot semantics.
+function prepareDefinition(def) {
+  if (!Object.hasOwn(TEMPLATE_KEYS,def.kind) || TEMPLATE_KEYS[def.kind]!==def.templateKey ||
+      !def.props || typeof def.props!=="object" || Array.isArray(def.props))
+    throw new Error("Définition ou type de template incohérent : "+def.key);
+  const t=template(def.templateKey);
+  if (!t) throw new Error("Template canonique introuvable : "+def.templateKey);
+  const props=clone(def.props);
+  if (["weapon","armor"].includes(def.kind)) {
+    const api=tmApi();
+    if(typeof api?.planEquipmentImprovementDefaults!=="function")
+      throw new Error("H0D : Template Manager compatible avec l'initialisation des améliorations requis.");
+    const plan=api.planEquipmentImprovementDefaults(t,props);
+    if(plan?.applicable!==true || !plan.additions || typeof plan.additions!=="object")
+      throw new Error("H0D : template d'équipement non reconnu pour les améliorations.");
+    for(const [key,value] of Object.entries(plan.additions)){
+      if(Object.hasOwn(props,key))throw new Error("H0D : initialisation non additive : "+key);
+      props[key]=clone(value);
+    }
+  }
+  return {t,props};
+}
+
+function assertPreparedItem(doc,def,prepared) {
+  const {t,props}=prepared;
+  const raw=typeof doc.toObject==="function"?doc.toObject().system?.props:doc.system?.props;
+  const bad=Object.keys(props).filter(k=>!Object.hasOwn(raw??{},k)||!deliveryValueMatches(raw[k],props[k]));
+  if(bad.length || doc.system?.template!==t.id ||
+      Number(doc.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
+      doc.getFlag(MODULE_ID,"catalogKey")!==def.key ||
+      doc.getFlag(MODULE_ID,"kind")!==def.kind)
+    throw new Error("Équipement non conforme après création : "+def.key+" ; "+bad.join(", "));
+}
+
 async function forceTemplateAndProps(doc, t, props) {
   const base = clone(t.system ?? {});
   base.template = t.id;
@@ -66,7 +100,9 @@ async function forceTemplateAndProps(doc, t, props) {
     base.uniqueId = doc.system?.uniqueId || foundry.utils.randomID();
   }
 
-  // 1) Appliquer réellement le template CSB.
+  // Include prepared inputs in both writes; CSB may reconstruct props.
+  base.props=foundry.utils.mergeObject(clone(base.props??{}),clone(props??{}),
+    {inplace:false,insertKeys:true,overwrite:true});
   await doc.update({system:base});
 
   // 2) Réinjecter les données après initialisation du template.
@@ -138,16 +174,17 @@ function registerDefinition(def){
   return canonical;
 }
 function registerDefinitions(defs=[]){return defs.map(registerDefinition);}
-function itemCreateData(def, {folderId=null, img=null, stockId=null, copyIndex=null}={}) {
-  const t = template(def.templateKey);
-  if (!t) throw new Error(`Template canonique introuvable : ${def.templateKey}`);
-
+function itemCreateData(def, {folderId=null, img=null, stockId=null, copyIndex=null, prepared=null}={}) {
+  const {t,props}=prepared??prepareDefinition(def);
+  const system=systemFromTemplate(t);
+  system.props=foundry.utils.mergeObject(clone(system.props??{}),clone(props),
+    {inplace:false,insertKeys:true,overwrite:true});
   return {
     name:def.name,
     type:"equippableItem",
     img:img || def.img || t.img || "icons/svg/item-bag.svg",
     folder:folderId,
-    system:systemFromTemplate(t),
+    system,
     flags:{
       [MODULE_ID]:{
         generated:true,
@@ -164,10 +201,9 @@ function itemCreateData(def, {folderId=null, img=null, stockId=null, copyIndex=n
   };
 }
 
-async function applyDefinition(doc, def) {
-  const t = template(def.templateKey);
-  if (!t) throw new Error(`Template canonique introuvable : ${def.templateKey}`);
-  await forceTemplateAndProps(doc, t, def.props ?? {});
+async function applyDefinition(doc, def, prepared=prepareDefinition(def)) {
+  const {t,props}=prepared;
+  await forceTemplateAndProps(doc,t,props);
   await doc.update({
     name:def.name,
     [`flags.${MODULE_ID}.generated`]:true,
@@ -178,6 +214,7 @@ async function applyDefinition(doc, def) {
     [`flags.${MODULE_ID}.source`]:def.source,
     [`flags.${MODULE_ID}.sourceTemplateId`]:t.id
   });
+  assertPreparedItem(doc,def,prepared);
   return doc;
 }
 
@@ -192,36 +229,25 @@ async function buildReferenceItem(key, {mode="update"}={}) {
   if(def.catalogue?.pret_pour_builder===false)throw new Error(`Plan non finalisé dans H0D Catalogue : ${key}`);
   
 
+  const matches=Array.from(game.items??[]).filter(i=>
+    i.getFlag(MODULE_ID,"generated")===true &&
+    i.getFlag(MODULE_ID,"catalogKey")===key &&
+    !i.getFlag(MODULE_ID,"stockId") &&
+    i.getFlag(MODULE_ID,"validationReference")!==true);
+  if(matches.length>1)throw new Error("H0D P0 : plusieurs références existantes ; arbitrage MJ requis.");
+  if(matches.length){
+    if(mode==="skip")return matches[0];
+    throw new Error("H0D P0 : reconstruction d'un Item existant suspendue ; utiliser Ignorer ou la maintenance ciblée.");
+  }
+  const prepared=prepareDefinition(def);
   const root = await ensureItemFolder(ROOT_FOLDER);
   const kindFolder = await ensureItemFolder(KIND_LABELS[def.kind] || "Autres", root.id);
   const originFolder = await ensureItemFolder(def.origin || "Sans origine", kindFolder.id);
-
-  let item = Array.from(game.items ?? []).find(i =>
-    i.getFlag(MODULE_ID, "generated") === true &&
-    i.getFlag(MODULE_ID, "catalogKey") === key &&
-    !i.getFlag(MODULE_ID, "stockId")
-  );
-
-  if (item && mode === "skip") return item;
-  if (item && mode === "replace") {
-    await item.delete();
-    item = null;
-  }
-
-  const preservedImage = item?.img ?? null;
-
-  if (!item) {
-    const [created] = await Item.implementation.createDocuments([
-      itemCreateData(def, {folderId:originFolder.id, img:preservedImage})
-    ]);
-    item = created;
-  }
-
-  await applyDefinition(item, def);
-  await item.update({
-    folder:originFolder.id,
-    img:preservedImage || item.img
-  });
+  const [item]=await Item.implementation.createDocuments([
+    itemCreateData(def,{folderId:originFolder.id,prepared})
+  ]);
+  if(!item)throw new Error("Création d'Item non confirmée : "+key);
+  await applyDefinition(item,def,prepared);
 
   return item;
 }
@@ -258,7 +284,8 @@ function requireActorDeliveryDefinition(key) {
   if (!t) throw new Error("Template canonique introuvable : "+def.templateKey);
   const quantityField=def.kind==="resource"?"H0D_Ressource_Quantite":
     def.kind==="object"?"H0D_Objet_Quantite":null;
-  return {def,t,quantityField};
+  const prepared=prepareDefinition(def);
+  return {def,t,quantityField,prepared};
 }
 /** Audit de disponibilité sans création de document, utilisable par H0D Loot. */
 function checkActorDelivery(key) {
@@ -289,18 +316,18 @@ async function createActorItems(key, actor, {units=1}={}) {
   if (actor?.documentName !== "Actor" || !actor.createEmbeddedDocuments || !actor.deleteEmbeddedDocuments)
     throw new Error("Inventaire destinataire invalide.");
   if (!Number.isSafeInteger(units) || units < 1) throw new Error("Quantité de livraison invalide.");
-  const {def,t,quantityField}=requireActorDeliveryDefinition(key);
+  const {def,t,quantityField,prepared}=requireActorDeliveryDefinition(key);
   const count=quantityField?1:units;
   if (count>100) throw new Error("Livraison de plus de 100 équipements distincts refusée.");
   const created=[];
   try {
     for(let i=0;i<count;i++){
-      const data=itemCreateData(def);
+      const data=itemCreateData(def,{prepared});
       delete data.folder;
       const [item]=await actor.createEmbeddedDocuments("Item",[data]);
       if(!item) throw new Error("Création d'Item non confirmée : "+key);
       created.push(item);
-      await applyDefinition(item,def);
+      await applyDefinition(item,def,prepared);
       const changes={};
       const props=item.system?.props??{};
       if(quantityField) changes["system.props."+quantityField]=String(units);
@@ -310,7 +337,7 @@ async function createActorItems(key, actor, {units=1}={}) {
       // Foundry/CSB may mutate or expand the update payload in-place (e.g. _id
       // or system). Capture the intended props before handing it to update().
       // Never derive expected catalogue keys from a returned update payload.
-      const expected=clone(def.props);
+      const expected=clone(prepared.props);
       for(const [field,value] of Object.entries(changes)){
         const key=field.slice("system.props.".length);
         if(!field.startsWith("system.props.")||!key)
@@ -331,6 +358,9 @@ async function createActorItems(key, actor, {units=1}={}) {
         throw new Error("Propriétés non conformes après création : "+
           mismatches.map(({field})=>JSON.stringify(field)).join(", "));
       }
+      const raw=typeof item.toObject==="function"?item.toObject().system?.props:item.system?.props;
+      const missingInputs=Object.keys(prepared.props).filter(k=>!Object.hasOwn(raw??{},k));
+      if(missingInputs.length)throw new Error("Propriétés non persistées après livraison : "+missingInputs.join(", "));
       if(item.system?.template!==t.id || Number(item.system?.templateSystemUniqueVersion)!==templateVersion(t) ||
           item.getFlag(MODULE_ID,"catalogKey")!==key ||
           (quantityField && Number(item.system?.props?.[quantityField])!==units))
@@ -378,6 +408,22 @@ function timestampLabel() {
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}h${pad(d.getMinutes())}`;
 }
 
+function matchStockItems(plans,docs,stockId) {
+  if(docs.length!==plans.length)throw new Error("H0D : stock créé partiellement ; diagnostic MJ requis.");
+  const byIndex=new Map(),ids=new Set();
+  for(const doc of docs){
+    const i=doc.getFlag(MODULE_ID,"copyIndex");
+    const plan=Number.isInteger(i)?plans[i-1]:null;
+    if(!plan || byIndex.has(i) || !doc.id || ids.has(doc.id) ||
+        doc.getFlag(MODULE_ID,"stockId")!==stockId ||
+        doc.getFlag(MODULE_ID,"catalogKey")!==plan.def.key ||
+        doc.getFlag(MODULE_ID,"kind")!==plan.def.kind)
+      throw new Error("H0D : identité de stock incohérente ; diagnostic MJ requis.");
+    byIndex.set(i,doc);ids.add(doc.id);
+  }
+  return plans.map((plan,i)=>({doc:byIndex.get(i+1),plan}));
+}
+
 async function buildStock({origin="caravanes-libres", kind="*", count=6, label=""}={}) {
   const state = templateState();
   if (!state.ok) throw new Error(state.message);
@@ -386,6 +432,7 @@ async function buildStock({origin="caravanes-libres", kind="*", count=6, label="
   const defs = selectStockCandidates({origin, kind, count});
   if (!defs.length) throw new Error("Aucun équipement ne correspond aux filtres du stock.");
 
+  const plans=defs.map(def=>({def,prepared:prepareDefinition(def)}));
   const root = await ensureItemFolder(STOCK_ROOT_FOLDER);
   const originLabel = origin === "*"
     ? "Stock mixte"
@@ -396,19 +443,11 @@ async function buildStock({origin="caravanes-libres", kind="*", count=6, label="
   );
 
   const stockId = foundry.utils.randomID();
-  const payload = defs.map((def, index) =>
-    itemCreateData(def, {folderId:folder.id, stockId, copyIndex:index+1})
-  );
-
-  const docs = await Item.implementation.createDocuments(payload);
-  for (let i=0; i<docs.length; i++) {
-    await applyDefinition(docs[i], defs[i]);
-    await docs[i].update({
-      folder:folder.id,
-      [`flags.${MODULE_ID}.stockId`]:stockId,
-      [`flags.${MODULE_ID}.copyIndex`]:i+1
-    });
-  }
+  const payload=plans.map(({def,prepared},index)=>
+    itemCreateData(def,{folderId:folder.id,stockId,copyIndex:index+1,prepared}));
+  const docs=await Item.implementation.createDocuments(payload);
+  const matched=matchStockItems(plans,docs,stockId);
+  for(const {doc,plan} of matched)await applyDefinition(doc,plan.def,plan.prepared);
 
   const rows = docs.map(doc => `<li>@UUID[${doc.uuid}]{${esc(doc.name)}}</li>`).join("");
   await ChatMessage.create({
@@ -423,37 +462,26 @@ async function buildValidationCatalog() {
   const state = templateState();
   if (!state.ok) throw new Error(state.message);
 
-  const root = await ensureItemFolder(REFERENCE_FOLDER);
-  let created=0, updated=0;
-
   const candidates=stockEligibleDefinitions();
-  for (const def of candidates) {
-    let item = Array.from(game.items ?? []).find(i =>
-      i.folder?.id === root.id &&
-      i.getFlag(MODULE_ID, "validationReference") === true &&
-      i.getFlag(MODULE_ID, "catalogKey") === def.key
-    );
-
-    const preservedImage = item?.img ?? null;
-    if (!item) {
-      const [doc] = await Item.implementation.createDocuments([
-        itemCreateData(def, {folderId:root.id})
-      ]);
-      item = doc;
-      created++;
-    } else {
-      updated++;
-    }
-
-    await applyDefinition(item, def);
-    await item.update({
-      folder:root.id,
-      img:preservedImage || item.img,
-      [`flags.${MODULE_ID}.validationReference`]:true
-    });
+  const existing=Array.from(game.items??[]).filter(i=>i.getFlag(MODULE_ID,"validationReference")===true);
+  let skipped=0,created=0;
+  const plans=[];
+  for(const def of candidates){
+    const matches=existing.filter(i=>i.getFlag(MODULE_ID,"catalogKey")===def.key);
+    if(matches.length>1)throw new Error("H0D P0 : plusieurs références de validation pour "+def.key);
+    if(matches.length){skipped++;continue;}
+    plans.push({def,prepared:prepareDefinition(def)});
   }
-
-  return {folder:root, created, updated, total:candidates.length};
+  const root=await ensureItemFolder(REFERENCE_FOLDER);
+  for(const {def,prepared} of plans){
+    const data=itemCreateData(def,{folderId:root.id,prepared});
+    data.flags[MODULE_ID].validationReference=true;
+    const [item]=await Item.implementation.createDocuments([data]);
+    if(!item)throw new Error("Création de référence non confirmée : "+def.key);
+    await applyDefinition(item,def,prepared);
+    created++;
+  }
+  return {folder:root,created,updated:0,skipped,total:candidates.length};
 }
 
 function catalogOptions() {
@@ -512,7 +540,7 @@ async function openBuilder() {
         <div class="form-group">
           <label>Mode</label>
           <select name="buildMode">
-            <option value="single">Créer / mettre à jour un équipement précis</option>
+            <option value="single">Créer un équipement précis</option>
             <option value="stock">Générer un stock de vendeur / caravane</option>
             <option value="validation">Construire le catalogue de validation</option>
           </select>
@@ -529,8 +557,8 @@ async function openBuilder() {
           <label>Si la référence existe déjà</label>
           <select name="existingMode">
             <option value="skip">Créer si absent / conserver si présent</option>
-            <option value="update">Mettre à jour (conserve l’image)</option>
-            <option value="replace">Recréer</option>
+            <option value="update" disabled>Mettre à jour — maintenance suspendue</option>
+            <option value="replace" disabled>Recréer — suspendu (P0)</option>
           </select>
         </div>
 
@@ -611,12 +639,12 @@ async function openBuilder() {
           }else if(v.buildMode==="validation"){
             const confirmed=await foundry.applications.api.DialogV2.confirm({
               window:{title:"H0D — Catalogue de validation"},
-              content:"<p>Construire / actualiser le catalogue de validation d'équipement ?</p>",
+              content:"<p>Créer les références de validation manquantes ? Les références existantes sont conservées.</p>",
               yes:{label:"Confirmer"},no:{label:"Annuler"}
             });
             if(!confirmed){status.textContent="Opération annulée.";return;}
             const report=await buildValidationCatalog();
-            status.textContent="Catalogue : "+report.total+" références ("+report.created+" créées, "+report.updated+" actualisées).";
+            status.textContent="Catalogue : "+report.total+" références ("+report.created+" créées, "+report.skipped+" conservées).";
             notify("info",status.textContent);
           }else status.textContent="Choisis un mode de génération valide.";
         }catch(err){
