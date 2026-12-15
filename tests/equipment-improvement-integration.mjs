@@ -8,6 +8,7 @@ const defs=[
  {key:"a",kind:"armor",name:"A",templateKey:"item-armure",props:{H0D_Armure_Type:"armure",H0D_Armure_Zone:"corps",H0D_Armure_Bonus_Defense:2,H0D_Armure_Encombrement:1,H0D_Armure_Active:true}}
 ];
 const templates=new Map(defs.map(d=>[d.templateKey,{id:d.templateKey,system:{props:{},templateSystemUniqueVersion:42}}]));
+for(const key of ["item-objet","item-ressource"])templates.set(key,{id:key,system:{props:{},templateSystemUniqueVersion:42}});
 const tm={getTemplate:k=>templates.get(k),planEquipmentImprovementDefaults:(t,p)=>({applicable:true,additions:Object.hasOwn(p,"slot")?{}:{slot:false,value:"0"}})};
 let id=0,fail=false,drop=false,reverse=true;
 const world=[],actorItems=[],folders=[];
